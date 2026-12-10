@@ -7,11 +7,13 @@ A normal share sends something from you to a friend. A **reverse share** flips i
 1. On the dashboard's **reverse** tab, fill in the form: a slug (`my-inbox`), when the link expires, a max size in MB, and optionally a passphrase.
 2. The result is a drop link: `https://your.site/r/my-inbox#<key>` - the uplink key rides the fragment, exactly like a paste.
 3. Friends open the link and upload files; every upload is an ordinary encrypted share created through the standard pipeline - the server never sees the key, so it cannot read arrivals. Senders need **no account and no site passphrase**: a drop link works on every instance, including locked (members-only) and passphrase-gated ones.
-4. Your dashboard lists each inbox with file count, total size, expiry and cap; expand a row for the drop link itself and the arrivals - links that decrypt locally in your browser (file names stay inside the encrypted bundles).
+4. Your dashboard lists each inbox with its upload count, total size, expiry and cap. Inboxes that received something open expanded: every upload is a **file bundle** row - click it (or its ↗ icon) and it opens in a new tab, decrypting locally in your browser. File names stay inside the encrypted bundles.
+
+The drop link itself is the page your **senders** see - copy it to send it (or to try it yourself); it never shows your files.
 
 ## passphrase uplinks
 
-Optionally protect an inbox with a passphrase instead of a fragment key: senders run a small unlock card, and their uploads re-open later through the ordinary passphrase flow - no fragment key needs to travel at all.
+Optionally protect an inbox with a passphrase instead of a fragment key: senders run a small unlock card, and their uploads re-open later through the ordinary passphrase flow - no fragment key needs to travel at all. To open an upload, enter the **drop link's passphrase** on the upload's page.
 
 ## drop links on locked instances
 

@@ -76,6 +76,16 @@ function expiryText(unixSec: number): string {
   return `expires in ${Math.round(h / 24)} d`;
 }
 
+// age for arrival rows (under an "arrivals" label): "just now" / "5 min ago"
+function agoText(unixSec: number): string {
+  const min = Math.round((Date.now() - unixSec * 1000) / 60000);
+  if (min < 1) return "just now";
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} d ago`;
+}
+
 export async function refreshMe(): Promise<void> {
   try {
     const res = await fetch("/api/me");
@@ -1026,11 +1036,12 @@ async function renderRshares(): Promise<void> {
     const chips: HTMLElement[] = [];
     if (r.pass) chips.push(chip("passphrase", "accent"));
     if (!valid) chips.push(chip("key missing", "burn"));
+    // the server counts uploads (each one a bundle of one or more files);
     // text-only arrivals carry no byte size - a "0 B" total would read as empty
     const files =
       r.uploads === 0
         ? "awaiting files"
-        : `${r.uploads} file${r.uploads === 1 ? "" : "s"}` + (r.bytes > 0 ? ` · ${humanSize(r.bytes)}` : "");
+        : `${r.uploads} upload${r.uploads === 1 ? "" : "s"}` + (r.bytes > 0 ? ` · ${humanSize(r.bytes)}` : "");
     const cp = iconBtn("Copy drop link", IC.copy);
     cp.addEventListener("click", () => void copy(uplink, cp));
     const del = iconBtn("Delete drop link", IC.del, "rowicon danger");
@@ -1053,19 +1064,24 @@ async function renderRshares(): Promise<void> {
         await renderRshares();
       })();
     });
+    // the arrivals are why a collector comes back: rows holding some start
+    // expanded. No "open" in the header - the drop link opens the SENDERS'
+    // upload page, which read as "open my files" and dead-ended there.
+    const expanded = r.items.length > 0;
     const chev = iconBtn("Show uploads", IC.chev, "rowicon chev");
-    chev.setAttribute("aria-expanded", "false");
+    chev.classList.toggle("open", expanded);
+    chev.setAttribute("aria-expanded", String(expanded));
     const row = itemRow(
       IC.inbox,
       name,
       chips,
       `${files} · ${expiryText(r.expires)} · max ${humanSize(r.maxSize)}`,
-      [cp, openLink(uplink, "Open drop link"), del, chev],
+      [cp, del, chev],
     );
 
     // collapsible detail: the drop link itself, key repair, arrivals
     const detail = document.createElement("div");
-    detail.className = "itemdetail hidden";
+    detail.className = expanded ? "itemdetail" : "itemdetail hidden";
     const linkLabel = document.createElement("span");
     linkLabel.className = "detaillabel";
     linkLabel.textContent = r.pass ? "drop link - share the passphrase over another channel" : "drop link - the key rides the #fragment";
@@ -1117,7 +1133,8 @@ async function renderRshares(): Promise<void> {
     }
     const arrLabel = document.createElement("span");
     arrLabel.className = "detaillabel";
-    arrLabel.textContent = r.items.length === 0 ? "arrivals - nothing uploaded yet" : "arrivals";
+    arrLabel.textContent =
+      r.items.length === 0 ? "arrivals - nothing uploaded yet" : r.pass ? "arrivals - they open with the drop link's passphrase" : "arrivals";
     detail.append(arrLabel);
     for (const it of r.items) {
       const ar = document.createElement("div");
@@ -1125,19 +1142,20 @@ async function renderRshares(): Promise<void> {
       const ico = document.createElement("span");
       ico.className = "subico";
       ico.innerHTML = it.size > 0 ? IC.files : IC.text; // static icon markup only
+      const href = location.origin + "/p/" + it.id + (r.pass ? "" : "#" + keyB64);
       const fid = document.createElement(valid ? "a" : "span");
-      fid.textContent = "/p/" + it.id;
+      fid.className = valid ? "subname" : "subname missing";
+      fid.textContent = it.size > 0 ? "file bundle" : "text paste";
       if (fid instanceof HTMLAnchorElement) {
-        fid.href = location.origin + "/p/" + it.id + (r.pass ? "" : "#" + keyB64);
+        fid.href = href;
         fid.target = "_blank";
         fid.rel = "noopener";
-      } else {
-        fid.className = "missing";
       }
       const fsize = document.createElement("span");
       fsize.className = "subsize";
-      fsize.textContent = it.size > 0 ? humanSize(it.size) : "text";
+      fsize.textContent = (it.size > 0 ? humanSize(it.size) + " · " : "") + agoText(it.created);
       ar.append(ico, fid, fsize);
+      if (valid) ar.append(openLink(href, "Open this upload"));
       detail.append(ar);
     }
     const toggle = (): void => {
