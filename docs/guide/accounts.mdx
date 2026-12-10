@@ -50,3 +50,5 @@ The config card's **who can paste** choice (or the env vars on first boot) gives
 | **members only** | passkey sign-in required | open | per the accounts choice |
 
 Reads **never** lock: a share link decrypts for anyone who has it, with or without an account. Burn-after-reading deletes still work for anonymous readers - the zero-knowledge contract does not depend on accounts.
+
+[Drop links](/guide/reverse-shares) keep working too: friends without an account upload through a reverse-share link on a locked or passphrase-gated instance. The link itself is the capability, scoped to its inbox - it opens nothing else.

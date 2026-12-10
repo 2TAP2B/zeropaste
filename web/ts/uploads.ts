@@ -30,6 +30,7 @@ export interface UploadOpts {
   preKeyB64?: string; // upload under a prepared key (reverse-share uplinks)
   preKey?: AesKey; // import-free variant (passphrase-derived uplink)
   preSalt?: string; // salt stored in the paste meta (passphrase-derived uplink)
+  inbox?: { slug: string; proof: string }; // drop-link upload: binds the session to the inbox (registered at finish)
   onProgress?: (pct: number, phase: "encrypt" | "upload" | "finish") => void;
   onSession?: (uploadId: string) => void; // lets callers abort/delete the temp session
   signal?: AbortSignal;
@@ -114,6 +115,8 @@ export async function uploadBundle(o: UploadOpts): Promise<UploadResult> {
       salt: saltB64,
       public: !!o.pub,
       slug: o.pub ? (o.slug ?? "") : "",
+      inbox: o.inbox?.slug ?? "",
+      proof: o.inbox?.proof ?? "",
     }),
   });
   if (!req.ok) {

@@ -55,19 +55,33 @@ export async function importKeyB64u(keyB64: string): Promise<AesKey> {
   return crypto.subtle.importKey("raw", bytesFromB64u(keyB64), "AES-GCM", false, ["encrypt"]);
 }
 
-export function deriveKey(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<AesKey> {
-  const base = crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, [
-    "deriveKey",
-  ]);
-  return base.then((b) =>
-    crypto.subtle.deriveKey(
-      { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
-      b,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"],
-    ),
-  );
+// PBKDF2-HMAC-SHA256 key material: deriveKey imports it as the AES key, drop
+// links also hash it into their drop proof (one 600k derivation for both)
+export async function deriveBytes(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const base = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS }, base, 256);
+  return new Uint8Array(bits);
+}
+
+// AES-256-GCM key from derived bytes - byte-identical to deriving it directly
+export function passKey(raw: Uint8Array<ArrayBuffer>): Promise<AesKey> {
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+export async function deriveKey(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<AesKey> {
+  return passKey(await deriveBytes(passphrase, salt));
+}
+
+// drop proof: SHA-256 over a label and the uplink key bytes. The owner sends
+// it when creating a drop link, senders with every upload; the server keeps
+// only its hash. It proves the intact link (or the passphrase) without
+// revealing the key - which is what lets drop links pass a locked instance.
+export async function dropProof(raw: Uint8Array<ArrayBuffer>): Promise<string> {
+  const label = enc.encode("zeropaste-drop-v1");
+  const msg = new Uint8Array(label.length + raw.length);
+  msg.set(label);
+  msg.set(raw, label.length);
+  return b64uFromBytes(new Uint8Array(await crypto.subtle.digest("SHA-256", msg)));
 }
 
 export async function seal(key: AesKey, text: string): Promise<string> {

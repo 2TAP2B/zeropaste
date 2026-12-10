@@ -1,12 +1,15 @@
 import { $ } from "./dom";
 import { uploadBundle, abortUpload, UploadAborted } from "./uploads";
 import { humanSize } from "./ui";
-import { deriveKey, open_, bytesFromB64u, importKeyB64u, AesKey, KEY_B64U } from "./crypto";
+import { deriveBytes, passKey, dropProof, open_, bytesFromB64u, importKeyB64u, AesKey, KEY_B64U } from "./crypto";
 import { stashForCreate } from "./account";
 
 // /r/<slug>#<keyB64>: the sender-facing reverse upload page. The slug picks
 // the inbox, the fragment key is required - uploads are encrypted client-side
 // with it, so nothing new reaches the server: same contract as every paste.
+// Each upload carries the drop proof (SHA-256 over the key bytes), which binds
+// it to the inbox and lets it pass any paste-access mode - senders need no
+// account and no site passphrase.
 let picked: File[] = [];
 let activeAbort: AbortController | null = null;
 let activeUpload = "";
@@ -24,7 +27,7 @@ function rfail(msg: string): void {
 }
 
 // the remaining inbox lifetime becomes the file TTL so uploads never die
-// before the collector checks the inbox; parsed again server-side
+// before the collector checks the inbox (the server caps it at the inbox expiry)
 function ttlFor(expires: number): string {
   const secs = Math.max(60, expires - Math.floor(Date.now() / 1000));
   if (secs >= 48 * 3600) return Math.min(Math.floor(secs / 86400), 365) + "d";
@@ -110,7 +113,8 @@ export async function reverseView(): Promise<void> {
     const tryUnlock = async (): Promise<void> => {
       const err = $("runlockerr") as HTMLElement;
       err.classList.add("hidden");
-      const key = await deriveKey(passIn.value, bytesFromB64u(meta.salt as string));
+      const raw = await deriveBytes(passIn.value, bytesFromB64u(meta.salt as string));
+      const key = await passKey(raw);
       let ok = false;
       try {
         ok = (await open_(meta.check as string, key)) === "zeropaste-rshare";
@@ -124,7 +128,7 @@ export async function reverseView(): Promise<void> {
         return;
       }
       unlock.classList.add("hidden");
-      await startBody(key, meta.expires, cap, meta.salt as string);
+      await startBody(key, await dropProof(raw), meta.expires, cap, meta.salt as string);
     };
     $("runlockbtn").addEventListener("click", () => void tryUnlock());
     passIn.addEventListener("keydown", (e) => {
@@ -145,15 +149,16 @@ export async function reverseView(): Promise<void> {
     // The stash is the client-side key store, never sent to the server.
     stashForCreate("rv:" + rslug, keyB64);
     history.replaceState(null, "", location.pathname);
-    await startBody(await importKeyB64u(keyB64), meta.expires, cap);
+    await startBody(await importKeyB64u(keyB64), await dropProof(bytesFromB64u(keyB64)), meta.expires, cap);
     return;
   }
   rfail("This drop link lost its decryption key - only the intact link (with the part after #) can upload.");
 }
 
 // drop card: listeners + send pipeline; key arrives unlocked (imported or
-// passphrase-derived), salt is set when the pass came from the passphrase flow
-async function startBody(key: AesKey, expires: number, cap: number, salt?: string): Promise<void> {
+// passphrase-derived) with its drop proof, salt is set when the pass came from
+// the passphrase flow
+async function startBody(key: AesKey, proof: string, expires: number, cap: number, salt?: string): Promise<void> {
   const drop = $("rdrop") as HTMLElement;
   const fileinput = $("rfileinput") as HTMLInputElement;
   drop.addEventListener("click", () => fileinput.click());
@@ -199,7 +204,7 @@ async function startBody(key: AesKey, expires: number, cap: number, salt?: strin
     void (async () => {
       try {
         label.textContent = "encrypting…";
-        const res = await uploadBundle({
+        await uploadBundle({
           note: "",
           files: picked,
           ttl: ttlFor(expires),
@@ -207,25 +212,16 @@ async function startBody(key: AesKey, expires: number, cap: number, salt?: strin
           pass: "",
           preKey: key,
           preSalt: salt,
+          inbox: { slug: rslug, proof }, // the server registers the finished upload with the inbox
           signal: ac.signal,
           onProgress: (pct, phase) => {
             fill.style.width = pct + "%";
-            label.textContent = phase === "encrypt" ? "encrypting…" : "uploading " + pct + "%";
+            label.textContent = phase === "encrypt" ? "encrypting…" : phase === "finish" ? "finishing…" : "uploading " + pct + "%";
           },
           onSession: (uploadId) => {
             activeUpload = uploadId; // enables abort/cleanup of the temp session
           },
         });
-        label.textContent = "finishing…";
-        const reg = await fetch("/api/rshare/" + rslug + "/in", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: res.id }),
-        });
-        if (!reg.ok) {
-          const e = ((await reg.json().catch(() => ({}))) as { error?: string }).error ?? "registration failed";
-          throw new Error(e);
-        }
         picked = [];
         renderChips();
         prog.classList.add("hidden");

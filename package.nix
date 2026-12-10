@@ -12,7 +12,7 @@
 # go.mod and the docker builder (golang:1.26-alpine).
 (buildGoModule.override { go = go_1_26; }) rec {
   pname = "zeropaste";
-  version = "0.12.7";
+  version = "0.12.8";
   # explicit fileset, not ./.: a non-flake build (callPackage from a working
   # tree) would otherwise copy data/ - incl. the HMAC key in .session.key -
   # into the world-readable nix store. main_test.go: the check phase runs it.

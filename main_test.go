@@ -1215,35 +1215,31 @@ func TestReverseShares(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
-	ppost := func(path, body, auth string) *httptest.ResponseRecorder {
+	ppost := func(path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", path, strings.NewReader(body))
-		if auth != "" {
-			req.Header.Set("Authorization", "Bearer "+auth)
-		} else {
-			req.Header.Set("Cookie", cookie)
-		}
+		req.Header.Set("Cookie", cookie)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
 	}
 
-	// create: happy path + validation
-	if rec := ppost("/api/rshare", `{"slug":"trip-photos","ttl":"7d","maxSize":104857600}`, ""); rec.Code != 200 {
+	// create: happy path + validation (every drop link carries its proof)
+	if rec := ppost("/api/rshare", inboxBody("trip-photos", "7d", 104857600, testProof)); rec.Code != 200 {
 		t.Fatalf("create inbox: got %d %s", rec.Code, rec.Body)
 	}
-	if rec := ppost("/api/rshare", `{"slug":"trip-photos","ttl":"7d","maxSize":1}`, ""); rec.Code != 409 {
+	if rec := ppost("/api/rshare", inboxBody("trip-photos", "7d", 1, testProof)); rec.Code != 409 {
 		t.Fatalf("slug collision: got %d, want 409", rec.Code)
 	}
-	if rec := ppost("/api/rshare", `{"slug":"ab","ttl":"7d","maxSize":1}`, ""); rec.Code != 400 {
+	if rec := ppost("/api/rshare", inboxBody("ab", "7d", 1, testProof)); rec.Code != 400 {
 		t.Fatalf("short slug: got %d, want 400", rec.Code)
 	}
-	if rec := ppost("/api/rshare", `{"slug":"wrong!slug","ttl":"7d","maxSize":1}`, ""); rec.Code != 400 {
+	if rec := ppost("/api/rshare", inboxBody("wrong!slug", "7d", 1, testProof)); rec.Code != 400 {
 		t.Fatalf("bad slug charset: got %d, want 400", rec.Code)
 	}
-	if rec := ppost("/api/rshare", `{"slug":"week","ttl":"31d","maxSize":1}`, ""); rec.Code != 400 {
+	if rec := ppost("/api/rshare", inboxBody("week", "31d", 1, testProof)); rec.Code != 400 {
 		t.Fatalf("ttl beyond ceiling: got %d, want 400", rec.Code)
 	}
-	if rec := ppost("/api/rshare", `{"slug":"huge","ttl":"1d","maxSize":68719476736}`, ""); rec.Code != 400 {
+	if rec := ppost("/api/rshare", inboxBody("huge", "1d", 68719476736, testProof)); rec.Code != 400 {
 		t.Fatalf("maxSize beyond blob cap: got %d, want 400", rec.Code)
 	}
 	// list shows the owned inbox
@@ -1252,52 +1248,26 @@ func TestReverseShares(t *testing.T) {
 		t.Fatalf("list: got %d %s", rec.Code, rec.Body)
 	}
 
-	// a friend uploads a paste through the standard endpoint, then registers it
-	reg := ppost("/api/paste", `{"data":"`+strings.Repeat("A", 40)+`","ttl":"7d"}`, "")
-	if reg.Code != 200 {
-		t.Fatalf("paste create: %d %s", reg.Code, reg.Body)
-	}
-	var pr struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(reg.Body.Bytes(), &pr)
-	tripPaste := pr.ID
-	if rec := ppost("/api/rshare/trip-photos/in", `{"id":"`+pr.ID+`"}`, "skip-cookie"); rec.Code != 200 {
-		t.Fatalf("register upload: got %d %s", rec.Code, rec.Body)
-	}
-	if rec := ppost("/api/rshare/trip-photos/in", `{"id":"`+pr.ID+`"}`, "skip-cookie"); rec.Code != 200 {
-		t.Fatalf("idempotent re-register: got %d %s", rec.Code, rec.Body)
-	}
+	// a friend without an account sends files through the drop link: the
+	// upload binds to the inbox at init and the server registers it at finish
+	tripPaste := dropUpload(t, h, "trip-photos", testProof, bytes.Repeat([]byte("x"), 40))
 	rec = pget("/api/rshares")
-	if !strings.Contains(rec.Body.String(), `"uploads":1`) {
+	if !strings.Contains(rec.Body.String(), `"uploads":1`) || !strings.Contains(rec.Body.String(), tripPaste) {
 		t.Fatalf("list upload count: %s", rec.Body)
 	}
-	// public meta hides inventory/owner
+	// public meta hides inventory, owner and the proof hash
 	rec = get(h, "/api/rshare/trip-photos")
-	if !strings.Contains(rec.Body.String(), `"maxSize"`) || strings.Contains(rec.Body.String(), "owner") {
+	if b := rec.Body.String(); !strings.Contains(b, `"maxSize"`) || strings.Contains(b, "owner") || strings.Contains(b, "proof") {
 		t.Fatalf("public meta leak: %s", rec.Body)
 	}
-	// unknown upload ids rejected
-	if rec := ppost("/api/rshare/trip-photos/in", `{"id":"AAAAAAAAAAAA"}`, "skip-cookie"); rec.Code != 404 {
-		t.Fatalf("unknown upload: got %d, want 404", rec.Code)
-	}
-	// oversized upload rejected by inbox cap: MAX_UPLOAD override + fresh inbox
+	// oversized upload rejected by the inbox cap at init: MAX_UPLOAD override + fresh inbox
 	oldCap := maxBlobBytes
 	maxBlobBytes = 1 << 20
 	t.Cleanup(func() { maxBlobBytes = oldCap })
-	if rec := ppost("/api/rshare", `{"slug":"small","ttl":"1d","maxSize":65536}`, ""); rec.Code != 200 {
+	if rec := ppost("/api/rshare", inboxBody("small", "1d", 65536, testProof)); rec.Code != 200 {
 		t.Fatalf("small inbox create: %d %s", rec.Code, rec.Body)
 	}
-	reg = ppost("/api/paste", `{"data":"`+strings.Repeat("A", 40)+`","ttl":"1h"}`, "")
-	if reg.Code != 200 {
-		t.Fatalf("paste create small: %d", reg.Code)
-	}
-	_ = json.Unmarshal(reg.Body.Bytes(), &pr)
-	// the bundle cap counts blob Len: fake a bundle-sized paste on disk
-	if err := os.WriteFile(filepath.Join(dir, pr.ID+".json"), []byte(`{"expires":4102444800,"len":1048576}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if rec := ppost("/api/rshare/small/in", `{"id":"`+pr.ID+`"}`, "skip-cookie"); rec.Code != 403 {
+	if _, rec := initUpload(t, h, `{"len":65537,"ttl":"1h","inbox":"small","proof":"`+testProof+`"}`); rec.Code != 403 {
 		t.Fatalf("oversized upload: got %d, want 403", rec.Code)
 	}
 
@@ -2937,9 +2907,6 @@ func TestRshareSlugTraversal(t *testing.T) {
 	if rec := get(h, slug); rec.Code != 404 {
 		t.Fatalf("traversal meta: got %d %s, want 404", rec.Code, rec.Body)
 	}
-	if rec := postTo(t, h, slug+"/in", `{"id":"`+created.ID+`"}`, ""); rec.Code != 404 {
-		t.Fatalf("traversal register: got %d %s, want 404", rec.Code, rec.Body)
-	}
 	if rec := adminDo(h, "DELETE", slug, "", sessionCookieFor(s)); rec.Code != 404 {
 		t.Fatalf("traversal delete: got %d %s, want 404", rec.Code, rec.Body)
 	}
@@ -2993,7 +2960,7 @@ func TestRshareDeleteAnon(t *testing.T) {
 	dir := t.TempDir()
 	s := testSession(t, dir)
 	h := build(dir, "")
-	if rec := postAs(t, h, "/api/rshare", `{"slug":"anon-target","ttl":"1d","maxSize":1024}`, sessionCookieFor(s)); rec.Code != 200 {
+	if rec := postAs(t, h, "/api/rshare", inboxBody("anon-target", "1d", 1024, testProof), sessionCookieFor(s)); rec.Code != 200 {
 		t.Fatalf("create inbox: %d %s", rec.Code, rec.Body)
 	}
 	srv := httptest.NewServer(h)
@@ -3027,7 +2994,7 @@ func TestRshareCreateExclusive(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "inboxes", "claimed.json"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rec := postAs(t, h, "/api/rshare", `{"slug":"claimed","ttl":"1d","maxSize":1024}`, sessionCookieFor(s))
+	rec := postAs(t, h, "/api/rshare", inboxBody("claimed", "1d", 1024, testProof), sessionCookieFor(s))
 	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "taken") {
 		t.Fatalf("racing claim: got %d %s, want 409", rec.Code, rec.Body)
 	}
@@ -3165,5 +3132,175 @@ func TestUploadFinishConcurrent(t *testing.T) {
 		if metaErr == nil && (err != nil || st.Size() != 21) {
 			t.Fatalf("round %d: meta without an intact blob after concurrent finishes: %v", round, err)
 		}
+	}
+}
+
+// --- drop links: the link (or its passphrase) is the upload capability ---
+
+// testProof stands in for the browser's drop proof (SHA-256 over the uplink
+// key bytes): the server only compares hashes, so any 32 bytes do
+var testProof = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+
+func inboxBody(slug, ttl string, maxSize int64, proof string) string {
+	return fmt.Sprintf(`{"slug":%q,"ttl":%q,"maxSize":%d,"proof":%q}`, slug, ttl, maxSize, proof)
+}
+
+// dropUpload is a sender without any credentials: init bound to the inbox,
+// every chunk, finish. Returns the finished paste id.
+func dropUpload(t *testing.T, h http.Handler, slug, proof string, blob []byte) string {
+	t.Helper()
+	up, rec := initUpload(t, h, fmt.Sprintf(`{"len":%d,"ttl":"7d","inbox":%q,"proof":%q}`, len(blob), slug, proof))
+	if rec.Code != 200 {
+		t.Fatalf("drop init: got %d %s", rec.Code, rec.Body)
+	}
+	for n, off := 0, 0; off < len(blob); n, off = n+1, off+int(up.ChunkSze) {
+		end := min(off+int(up.ChunkSze), len(blob))
+		if rec := put(t, h, fmt.Sprintf("/api/uploads/%s/%d", up.ID, n), blob[off:end], ""); rec.Code != 204 {
+			t.Fatalf("drop chunk %d: got %d %s", n, rec.Code, rec.Body)
+		}
+	}
+	rec = postTo(t, h, "/api/uploads/"+up.ID+"/finish", "", "")
+	var out struct {
+		ID string `json:"id"`
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.ID == "" {
+		t.Fatalf("drop finish: got %d %s", rec.Code, rec.Body)
+	}
+	return out.ID
+}
+
+// a drop link works for senders without an account whatever the paste
+// access mode; the plain create lane stays shut on the closed modes
+func TestDropLinkLane(t *testing.T) {
+	tinyChunks(t)
+	for _, mode := range []string{"open", "passphrase", "members"} {
+		t.Run(mode, func(t *testing.T) {
+			key, closed := "", 0
+			switch mode {
+			case "passphrase":
+				key, closed = "site-secret", 401
+			case "members":
+				t.Setenv("LOCKED", "true")
+				closed = 403
+			}
+			dir := t.TempDir()
+			s := testSession(t, dir)
+			h := build(dir, key)
+			owner := sessionCookieFor(s)
+			if rec := postAs(t, h, "/api/rshare", inboxBody("trip-photos", "1h", 32, testProof), owner); rec.Code != 200 {
+				t.Fatalf("create inbox: %d %s", rec.Code, rec.Body)
+			}
+			if closed != 0 {
+				if _, rec := initUpload(t, h, `{"len":21,"ttl":"1h"}`); rec.Code != closed {
+					t.Fatalf("plain lane: got %d, want %d", rec.Code, closed)
+				}
+			}
+			id := dropUpload(t, h, "trip-photos", testProof, bytes.Repeat([]byte("x"), 21))
+			if rec := adminDo(h, "GET", "/api/rshares", "", owner); !strings.Contains(rec.Body.String(), `"uploads":1`) || !strings.Contains(rec.Body.String(), id) {
+				t.Fatalf("arrival not registered: %s", rec.Body)
+			}
+			// arrivals die with their inbox: 7d asked, the drop link lives 1h
+			bi := loadInbox(dir, "trip-photos")
+			var p paste
+			b, _ := os.ReadFile(filepath.Join(dir, id+".json"))
+			if json.Unmarshal(b, &p) != nil || bi == nil || p.Expires > bi.Expires {
+				t.Fatalf("arrival outlives its inbox: paste %+v inbox %+v", p, bi)
+			}
+			// reads stay open: the collector opens the arrival like any share
+			if rec := get(h, "/api/paste/"+id); rec.Code != 200 {
+				t.Fatalf("arrival read: got %d", rec.Code)
+			}
+		})
+	}
+}
+
+// abuse cases on a locked instance: a drop link opens its own inbox and
+// nothing else - proof, cap, lifetime and identity of the inbox all hold
+func TestDropLinkGuards(t *testing.T) {
+	tinyChunks(t)
+	t.Setenv("LOCKED", "true")
+	dir := t.TempDir()
+	s, ownerID := testAdmin(t, dir)
+	h := build(dir, "")
+	owner := sessionCookieForID(s, ownerID)
+	if rec := postAs(t, h, "/api/rshare", inboxBody("trip-photos", "1h", 16, testProof), owner); rec.Code != 200 {
+		t.Fatalf("create inbox: %d %s", rec.Code, rec.Body)
+	}
+	other := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	for _, c := range []struct {
+		name, body string
+		want       int
+	}{
+		{"wrong proof", `{"len":8,"ttl":"1h","inbox":"trip-photos","proof":"` + other + `"}`, 403},
+		{"no proof", `{"len":8,"ttl":"1h","inbox":"trip-photos"}`, 403},
+		{"unknown inbox", `{"len":8,"ttl":"1h","inbox":"nobody-here","proof":"` + testProof + `"}`, 404},
+		{"traversal", `{"len":8,"ttl":"1h","inbox":"../x","proof":"` + testProof + `"}`, 404},
+		{"public lane", `{"len":8,"ttl":"1h","public":true,"inbox":"trip-photos","proof":"` + testProof + `"}`, 400},
+		{"over the cap", `{"len":17,"ttl":"1h","inbox":"trip-photos","proof":"` + testProof + `"}`, 403},
+	} {
+		if _, rec := initUpload(t, h, c.body); rec.Code != c.want {
+			t.Fatalf("%s: got %d %s, want %d", c.name, rec.Code, rec.Body, c.want)
+		}
+	}
+	// creating a drop link requires a well-formed proof
+	for _, body := range []string{`{"slug":"no-proof","ttl":"1h","maxSize":16}`, inboxBody("short-proof", "1h", 16, "AAAA")} {
+		if rec := postAs(t, h, "/api/rshare", body, owner); rec.Code != 400 {
+			t.Fatalf("create %s: got %d, want 400", body, rec.Code)
+		}
+	}
+	bound := func() string { // init + the single chunk of an 8-byte bundle
+		up, rec := initUpload(t, h, `{"len":8,"ttl":"1h","inbox":"trip-photos","proof":"`+testProof+`"}`)
+		if rec.Code != 200 {
+			t.Fatalf("bound init: %d %s", rec.Code, rec.Body)
+		}
+		if rec := put(t, h, "/api/uploads/"+up.ID+"/0", make([]byte, 8), ""); rec.Code != 204 {
+			t.Fatalf("bound chunk: %d %s", rec.Code, rec.Body)
+		}
+		return up.ID
+	}
+	// the inbox dies mid-upload: finish fails and leaves no paste behind
+	id := bound()
+	if rec := adminDo(h, "DELETE", "/api/rshare/trip-photos", "", owner); rec.Code != 200 {
+		t.Fatalf("delete inbox: %d %s", rec.Code, rec.Body)
+	}
+	if rec := postTo(t, h, "/api/uploads/"+id+"/finish", "", ""); rec.Code != 404 {
+		t.Fatalf("finish into a deleted inbox: got %d, want 404", rec.Code)
+	}
+	for _, ext := range []string{".json", ".blob"} {
+		if _, err := os.Stat(filepath.Join(dir, id+ext)); !os.IsNotExist(err) {
+			t.Fatalf("finish into a deleted inbox left %s behind", ext)
+		}
+	}
+	// slugs are global: a recreated inbox is a different one, an in-flight
+	// upload bound to its predecessor must not land in it
+	if rec := postAs(t, h, "/api/rshare", inboxBody("trip-photos", "1h", 16, testProof), owner); rec.Code != 200 {
+		t.Fatalf("recreate inbox: %d %s", rec.Code, rec.Body)
+	}
+	id = bound()
+	bi := loadInbox(dir, "trip-photos")
+	bi.Created++ // the recreation, compressed into the session window
+	if err := saveInbox(dir, bi); err != nil {
+		t.Fatal(err)
+	}
+	if rec := postTo(t, h, "/api/uploads/"+id+"/finish", "", ""); rec.Code != 404 {
+		t.Fatalf("finish into a recreated inbox: got %d, want 404", rec.Code)
+	}
+	// an expired inbox opens nothing
+	bi.Expires = time.Now().Unix() - 1
+	if err := saveInbox(dir, bi); err != nil {
+		t.Fatal(err)
+	}
+	if _, rec := initUpload(t, h, `{"len":8,"ttl":"1h","inbox":"trip-photos","proof":"`+testProof+`"}`); rec.Code != 404 {
+		t.Fatalf("expired inbox: got %d, want 404", rec.Code)
+	}
+	// ponytail: inboxes from before the drop proof carry no hash and accept
+	// any sender until they expire
+	legacy := &inbox{Slug: "legacy", Owner: ownerID, MaxSize: 16, Expires: time.Now().Add(time.Hour).Unix(), Created: time.Now().Unix(), Uploads: []inboxItem{}}
+	if err := saveInbox(dir, legacy); err != nil {
+		t.Fatal(err)
+	}
+	id = dropUpload(t, h, "legacy", "", make([]byte, 8))
+	if bi := loadInbox(dir, "legacy"); bi == nil || len(bi.Uploads) != 1 || bi.Uploads[0].ID != id {
+		t.Fatalf("legacy arrival not registered: %+v", bi)
 	}
 }

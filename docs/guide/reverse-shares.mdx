@@ -6,19 +6,31 @@ A normal share sends something from you to a friend. A **reverse share** flips i
 
 1. On the dashboard's **reverse** tab, fill in the form: a slug (`my-inbox`), when the link expires, a max size in MB, and optionally a passphrase.
 2. The result is a drop link: `https://your.site/r/my-inbox#<key>` - the uplink key rides the fragment, exactly like a paste.
-3. Friends open the link and upload files; every upload is an ordinary encrypted share created through the standard pipeline - the server never sees the key, so it cannot read arrivals.
+3. Friends open the link and upload files; every upload is an ordinary encrypted share created through the standard pipeline - the server never sees the key, so it cannot read arrivals. Senders need **no account and no site passphrase**: a drop link works on every instance, including locked (members-only) and passphrase-gated ones.
 4. Your dashboard lists each inbox with file count, total size, expiry and cap; expand a row for the drop link itself and the arrivals - links that decrypt locally in your browser (file names stay inside the encrypted bundles).
 
 ## passphrase uplinks
 
 Optionally protect an inbox with a passphrase instead of a fragment key: senders run a small unlock card, and their uploads re-open later through the ordinary passphrase flow - no fragment key needs to travel at all.
 
+## drop links on locked instances
+
+A drop link is an upload capability. The sender's browser derives a **drop proof** - SHA-256 over the uplink key, or over the key derived from the passphrase - and sends it with every upload. The server keeps only a hash of it, stored when you create the link, so it learns nothing about the key.
+
+A valid proof binds the upload to your inbox and lets it through whatever the instance's [paste access](/guide/configuration) is - anyone, gate passphrase or members only. The binding is narrow:
+
+- the upload must fit the inbox's size cap;
+- it lives no longer than the inbox;
+- the server registers it with the inbox itself when it finishes, so nothing uploaded through a drop link can stay hidden from you - and deleting the inbox removes it.
+
+Someone who only knows (or guesses) the slug gets nothing: without the key or the passphrase there is no proof. Drop links created before v0.12.8 carry no proof hash; on a closed instance they accept uploads from anyone who knows the slug until they expire - recreate them if that matters.
+
 ## rules
 
 - slugs are globally unique (`3-32` chars, `a-z0-9_-`);
-- the sender side (`GET /api/rshare/<slug>`, upload, register) is public and rate limited; the sender only ever learns the size cap and expiry - never your inventory;
+- the sender side (`GET /api/rshare/<slug>` and the uploads) needs no account; uploads are rate limited, and the sender only ever learns the size cap, the expiry and (passphrase links) the public salt - never your inventory;
 - deleting an inbox **deletes every registered paste with it** - you hold the uplink key, so contents without it would be dead weight;
-- expired inboxes vanish with their contents.
+- arrivals expire with their inbox (the server caps every upload's lifetime at the inbox expiry), so expired inboxes vanish with their contents.
 
 ## recovery of a lost key
 

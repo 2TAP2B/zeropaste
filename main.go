@@ -94,9 +94,11 @@ func resolveFootVer() string {
 
 // ---- reverse share inbox: data/inboxes/<slug>.json, one file per drop ----
 // 0600 like everything else. The inbox is METADATA (ids, sizes, expiry): file
-// contents are normal encrypted pastes/bundles uploaded through the standard
-// create/upload endpoints with the share key riding the upload link fragment,
-// so the zero-knowledge contract holds unchanged.
+// contents are normal encrypted bundles uploaded through the standard upload
+// endpoints with the share key riding the upload link fragment (or derived
+// from the passphrase), so the zero-knowledge contract holds unchanged. The
+// drop link is the upload capability: a session bound to a proven, live
+// inbox at init passes any paste-access mode, and finish registers it here.
 
 type inboxItem struct {
 	ID      string `json:"id"`
@@ -105,14 +107,38 @@ type inboxItem struct {
 }
 
 type inbox struct {
-	Slug    string      `json:"slug"`
-	Owner   string      `json:"owner"`
-	MaxSize int64       `json:"maxSize"`
-	Expires int64       `json:"expires"`
-	Created int64       `json:"created"`
-	Salt    string      `json:"salt,omitempty"`  // set → passphrase uplink: senders derive from salt + passphrase
-	Check   string      `json:"check,omitempty"` // sealed verifier so senders detect a wrong passphrase
-	Uploads []inboxItem `json:"uploads"`
+	Slug      string      `json:"slug"`
+	Owner     string      `json:"owner"`
+	MaxSize   int64       `json:"maxSize"`
+	Expires   int64       `json:"expires"`
+	Created   int64       `json:"created"`
+	Salt      string      `json:"salt,omitempty"`      // set → passphrase uplink: senders derive from salt + passphrase
+	Check     string      `json:"check,omitempty"`     // sealed verifier so senders detect a wrong passphrase
+	ProofHash string      `json:"proofHash,omitempty"` // drop proof, hashed again - see proves
+	Uploads   []inboxItem `json:"uploads"`
+}
+
+// proofHash: what an inbox stores of a drop proof - one more SHA-256, so the
+// file never holds anything a sender could present
+func proofHash(proof []byte) string {
+	sum := sha256.Sum256(proof)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// proves: does an upload hold this drop link? The sender's proof is SHA-256
+// over the uplink key bytes (fragment key or passphrase-derived), which only
+// the intact link or the passphrase yields; neither key nor proof rests here.
+// ponytail: inboxes created before the drop proof carry no hash and accept
+// any sender until they expire (MAX_TTL_DAYS bounds that window).
+func (bi *inbox) proves(proof string) bool {
+	if bi.ProofHash == "" {
+		return true
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(proof)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(proofHash(raw)), []byte(bi.ProofHash)) == 1
 }
 
 func inboxesAttachment(dir string) string {
@@ -150,8 +176,40 @@ func saveInbox(dir string, bi *inbox) error {
 	return os.WriteFile(p, b, 0o600)
 }
 
-// rshareCreate: POST /api/rshare (session required). Body {slug, ttl, maxSize}.
-// The uplink key is generated client-side and lives in the uplink fragment.
+// boundInbox: the inbox a drop-link upload session was bound to at init,
+// still live and still the same one - slugs are global, so a deleted and
+// recreated slug must not capture an in-flight upload.
+func boundInbox(dir string, u uprec) *inbox {
+	if !validSlug(u.Inbox) {
+		return nil
+	}
+	bi := loadInbox(dir, u.Inbox)
+	if bi == nil || bi.Created != u.InboxAt || bi.Expires < time.Now().Unix() {
+		return nil
+	}
+	return bi
+}
+
+var errNoInbox = errors.New("no such reverse share")
+
+// addArrival registers a finished drop-link upload with its inbox, under the
+// inbox lock: concurrent senders must not drop each other's rows, and an
+// owner delete that won the lock must not be undone.
+func (s *sessions) addArrival(dir string, u uprec, id string) error {
+	s.inboxMu.Lock()
+	defer s.inboxMu.Unlock()
+	bi := boundInbox(dir, u)
+	if bi == nil {
+		return errNoInbox
+	}
+	bi.Uploads = append(bi.Uploads, inboxItem{ID: id, Size: u.Len, Created: time.Now().Unix()})
+	return saveInbox(dir, bi)
+}
+
+// rshareCreate: POST /api/rshare (session required). Body {slug, ttl, maxSize,
+// salt?, check?, proof}. The uplink key is generated client-side and lives in
+// the uplink fragment (or derives from the passphrase); the drop proof's hash
+// lets senders without an account upload into this inbox only.
 func (s *sessions) rshareCreate(dir string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		i := s.identFrom(r)
@@ -166,6 +224,7 @@ func (s *sessions) rshareCreate(dir string) http.HandlerFunc {
 			MaxSize int64  `json:"maxSize"`
 			Salt    string `json:"salt"`  // optional: passphrase uplink (server stores the public salt only)
 			Check   string `json:"check"` // optional: sealed verifier, must pair with salt
+			Proof   string `json:"proof"` // drop proof: SHA-256 over the uplink key bytes (see inbox.proves)
 		}
 		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 			httpError(w, 400, "invalid request body")
@@ -190,6 +249,11 @@ func (s *sessions) rshareCreate(dir string) http.HandlerFunc {
 			httpError(w, 400, "check verifier requires salt")
 			return
 		}
+		proof, err := base64.RawURLEncoding.DecodeString(q.Proof)
+		if err != nil || len(proof) != sha256.Size {
+			httpError(w, 400, "drop proof missing or malformed")
+			return
+		}
 		ttl, ok := parseTTL(q.TTL)
 		if !ok || ttl < time.Minute || ttl > time.Duration(cfgMaxTTL())*24*time.Hour {
 			httpError(w, 400, fmt.Sprintf("ttl must be between 1 minute and %d days", cfgMaxTTL()))
@@ -209,7 +273,7 @@ func (s *sessions) rshareCreate(dir string) http.HandlerFunc {
 			httpError(w, 403, "share limit reached for this account")
 			return
 		}
-		bi := inbox{Slug: q.Slug, Owner: i.ID, MaxSize: q.MaxSize, Expires: time.Now().Add(ttl).Unix(), Created: time.Now().Unix(), Salt: q.Salt, Check: q.Check, Uploads: []inboxItem{}}
+		bi := inbox{Slug: q.Slug, Owner: i.ID, MaxSize: q.MaxSize, Expires: time.Now().Add(ttl).Unix(), Created: time.Now().Unix(), Salt: q.Salt, Check: q.Check, ProofHash: proofHash(proof), Uploads: []inboxItem{}}
 		b, _ := json.Marshal(&bi)
 		// slugs are globally unique across owners: O_EXCL turns a racing
 		// creator into 409 instead of one silently overwriting the other
@@ -308,70 +372,6 @@ func rshareMeta(dir string) http.HandlerFunc {
 			return
 		}
 		respond(w, 200, map[string]any{"maxSize": bi.MaxSize, "expires": bi.Expires, "salt": bi.Salt, "check": bi.Check})
-	}
-}
-
-// rshareIn: POST /api/rshare/{slug}/in (public, rate limited, senders). Body
-// {id}: registers an already-uploaded paste against the inbox. The upload
-// page created it through the standard encrypted endpoints with the uplink
-// key in the fragment.
-func (s *sessions) rshareIn(dir string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		slug := r.PathValue("slug")
-		if !validSlug(slug) { // sole traversal gate before loadInbox joins the path
-			httpError(w, 404, "no such reverse share")
-			return
-		}
-		bi := loadInbox(dir, slug)
-		if bi == nil || bi.Expires < time.Now().Unix() {
-			httpError(w, 404, "no such reverse share")
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
-		var q struct {
-			ID string `json:"id"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
-			httpError(w, 400, "invalid request body")
-			return
-		}
-		if !validID(q.ID) {
-			httpError(w, 400, "bad id")
-			return
-		}
-		// load-append-save under the inbox lock: concurrent senders must not
-		// drop each other's registrations (re-load: the pre-check above ran
-		// before the body read and holds no lock)
-		s.inboxMu.Lock()
-		defer s.inboxMu.Unlock()
-		if bi = loadInbox(dir, slug); bi == nil || bi.Expires < time.Now().Unix() {
-			httpError(w, 404, "no such reverse share")
-			return
-		}
-		rb, _ := os.ReadFile(filepath.Join(dir, q.ID+".json"))
-		var p paste
-		if json.Unmarshal(rb, &p) != nil || p.Expires < time.Now().Unix() {
-			httpError(w, 404, "upload not found")
-			return
-		}
-		size := p.Len // bundles carry Len; text pastes are 0 at the server
-		if size > bi.MaxSize {
-			httpError(w, 403, "file exceeds the reverse share cap")
-			return
-		}
-		for _, u := range bi.Uploads { // idempotent: same paste re-registered
-			if u.ID == q.ID {
-				respond(w, 200, map[string]bool{"ok": true})
-				return
-			}
-		}
-		bi.Uploads = append(bi.Uploads, inboxItem{ID: q.ID, Size: size, Created: time.Now().Unix()})
-		if err := saveInbox(dir, bi); err != nil {
-			log.Print(err)
-			httpError(w, 500, "could not register upload")
-			return
-		}
-		respond(w, 200, map[string]bool{"ok": true})
 	}
 }
 
@@ -843,14 +843,14 @@ func build(dir, createKey string) http.Handler {
 	mux.Handle("POST /api/gate", secure(rl.guard(hf(gateVerify(createKey)))))
 	mux.Handle("GET /", secure(hf(serveIndex)))
 	mux.Handle("GET /p/", secure(hf(serveIndex))) // SPA route, id parsed client-side
-	mux.Handle("POST /api/paste", secure(rl.guard(authGate(createKey, hf(create(dir, owns))))))
+	mux.Handle("POST /api/paste", secure(rl.guard(hf(create(dir, createKey, owns)))))
 	mux.Handle("GET /api/paste/{id}", secure(hf(readAPI(dir))))
 	mux.Handle("GET /api/paste/{id}/blob", secure(hf(readBlob(dir))))
 	mux.Handle("DELETE /api/paste/{id}", secure(hf(deleteAPI(dir, owns))))
-	mux.Handle("POST /api/uploads", secure(rl.guard(authGate(createKey, hf(uploadInit(dir, owns))))))
-	mux.Handle("PUT /api/uploads/{id}/{n}", secure(authGate(createKey, hf(uploadChunk(dir)))))
+	mux.Handle("POST /api/uploads", secure(rl.guard(hf(uploadInit(dir, createKey, owns)))))
+	mux.Handle("PUT /api/uploads/{id}/{n}", secure(hf(uploadChunk(dir, createKey, owns))))
 	mux.Handle("DELETE /api/uploads/{id}", secure(hf(uploadAbort(dir))))
-	mux.Handle("POST /api/uploads/{id}/finish", secure(rl.guard(authGate(createKey, hf(uploadFinish(dir, owns))))))
+	mux.Handle("POST /api/uploads/{id}/finish", secure(rl.guard(hf(uploadFinish(dir, createKey, owns)))))
 	mux.Handle("GET /assets/", secure(assets()))
 	// phase-2 identity (passkeys) + active-share dashboard. USER_ACCOUNTS=false
 	// drops the ceremony routes entirely (404 for any client that still calls
@@ -865,8 +865,9 @@ func build(dir, createKey string) http.Handler {
 		mux.Handle("POST /api/identity/name", secure(rl.guard(hf(sess.identityName()))))
 		mux.Handle("GET /api/shares", secure(hf(owns.list())))
 		// reverse shares: setup/list/delete are owner-only (session); the
-		// sender-facing meta + upload registration stay registered even when
-		// accounts are later disabled, so live uplinks keep working
+		// sender-facing meta stays registered even when accounts are later
+		// disabled - live drop links keep working (their uploads ride the
+		// standard upload routes, bound to the inbox)
 		mux.Handle("POST /api/rshare", secure(rl.guard(hf(sess.rshareCreate(dir)))))
 		mux.Handle("GET /api/rshares", secure(hf(rshareList(dir, sess))))
 		mux.Handle("DELETE /api/rshare/{slug}", secure(hf(rshareDelete(dir, sess))))
@@ -882,10 +883,9 @@ func build(dir, createKey string) http.Handler {
 		mux.Handle("GET /api/admin/invites", secure(adminInvitesList(sess)))
 		mux.Handle("DELETE /api/admin/invites/{token}", secure(adminInviteDelete(sess)))
 	}
-	mux.Handle("GET /api/rshare/{slug}", secure(hf(rshareMeta(dir))))                  // public: sender page header
-	mux.Handle("POST /api/rshare/{slug}/in", secure(rl.guard(hf(sess.rshareIn(dir))))) // public: sender registers upload
-	mux.Handle("GET /dash", secure(hf(serveIndex)))                                    // dashboard SPA route
-	mux.Handle("GET /r/", secure(hf(serveIndex)))                                      // reverse-upload SPA route, slug parsed client-side
+	mux.Handle("GET /api/rshare/{slug}", secure(hf(rshareMeta(dir)))) // public: sender page header
+	mux.Handle("GET /dash", secure(hf(serveIndex)))                   // dashboard SPA route
+	mux.Handle("GET /r/", secure(hf(serveIndex)))                     // reverse-upload SPA route, slug parsed client-side
 	// CSRF: cookie-authenticated POSTs must not ride a cross-origin or
 	// same-site (sibling subdomain) form; requests without Sec-Fetch-Site and
 	// Origin (curl, scripts) pass, safe methods always pass
@@ -1320,28 +1320,23 @@ func adminApply(sess *sessions) http.HandlerFunc {
 	})
 }
 
-// authGate checks Authorization: Bearer <key> in constant time while
-// passphrase mode is active; otherwise it is a pass-through (open mode has no
-// gate, members mode authenticates by session - the double-gate encoding is
-// gone since v0.12.1).
-func authGate(key string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !cfgGateOn(key) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		eff := cfgCreateKey(key) // file layer can add or replace the boot key
-		if eff == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
+// laneOpen: may this request use the create lane? Passphrase mode wants the
+// site key as Bearer (401), members mode a signed-in identity (403), open
+// mode lets everyone in. Uploads bound to a drop link skip it: the proven,
+// live inbox is their capability (uploadInit binds it, finish re-checks).
+func laneOpen(w http.ResponseWriter, r *http.Request, key string, owns *shareIndex) bool {
+	if cfgGateOn(key) {
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(eff)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(cfgCreateKey(key))) != 1 {
 			httpError(w, 401, "authorization required")
-			return
+			return false
 		}
-		next.ServeHTTP(w, r)
-	})
+	}
+	if cfgLocked() && owns.sess.identFrom(r) == nil { // v0.11: invite-only compose lane
+		httpError(w, 403, "sign in to paste on this locked instance")
+		return false
+	}
+	return true
 }
 
 func secure(next http.Handler) http.Handler {
@@ -1504,7 +1499,7 @@ func assets() http.Handler {
 	}))
 }
 
-func create(dir string, owns *shareIndex) http.HandlerFunc {
+func create(dir, key string, owns *shareIndex) http.HandlerFunc {
 	type req struct {
 		Data   string `json:"data"`
 		Salt   string `json:"salt"`
@@ -1516,8 +1511,7 @@ func create(dir string, owns *shareIndex) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
-		if cfgLocked() && owns.sess.identFrom(r) == nil { // v0.11: invite-only compose lane
-			httpError(w, 403, "sign in to paste on this locked instance")
+		if !laneOpen(w, r, key, owns) {
 			return
 		}
 		var req req
@@ -1862,10 +1856,25 @@ type uprec struct {
 	Created int64  `json:"created"`
 	Public  bool   `json:"public,omitempty"` // plaintext lane: init gated on session + switch, finish re-checks
 	Slug    string `json:"slug,omitempty"`   // custom link name, claimed at finish (blob first, then meta O_EXCL)
-	// Tombstone: slugged sessions cannot be removed at finish (the second
-	// finish must still answer 200 with the slug). The dir lingers until the
+	// drop-link upload: the inbox slug and its created stamp (a recreated
+	// slug is another inbox) - the session's capability, registered at finish
+	Inbox   string `json:"inbox,omitempty"`
+	InboxAt int64  `json:"inboxAt,omitempty"`
+	// Tombstone: slugged and drop-link sessions cannot be removed at finish
+	// (the second finish must still answer 200 - under the slug, or without
+	// lane credentials the sender never had). The dir lingers until the
 	// sweep reaps it by age; chunk PUTs to a finished session 404 via this.
 	Finished string `json:"finished,omitempty"`
+}
+
+// loadUprec reads an upload session manifest (zero value when missing)
+func loadUprec(dir, id string) (uprec, bool) {
+	var u uprec
+	b, err := os.ReadFile(filepath.Join(dir, "uploads", id, "upload.json"))
+	if err != nil || json.Unmarshal(b, &u) != nil {
+		return uprec{}, false
+	}
+	return u, true
 }
 
 func chunksFor(total, chunk int64) int64 {
@@ -1874,7 +1883,7 @@ func chunksFor(total, chunk int64) int64 {
 
 // uploadInit creates an upload session: uploads/<id>/ holds the manifest and
 // one file per chunk. Body-session ids share paste-id secrecy (capability).
-func uploadInit(dir string, owns *shareIndex) http.HandlerFunc {
+func uploadInit(dir, key string, owns *shareIndex) http.HandlerFunc {
 	type req struct {
 		Len    int64  `json:"len"`
 		TTL    string `json:"ttl"`
@@ -1882,16 +1891,38 @@ func uploadInit(dir string, owns *shareIndex) http.HandlerFunc {
 		Burn   bool   `json:"burn"`
 		Public bool   `json:"public"`
 		Slug   string `json:"slug"`
+		Inbox  string `json:"inbox"` // drop-link upload: the inbox slug
+		Proof  string `json:"proof"` // and the sender's drop proof
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
-		if cfgLocked() && owns.sess.identFrom(r) == nil { // v0.11: invite-only compose lane
-			httpError(w, 403, "sign in to paste on this locked instance")
-			return
-		}
 		var req req
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, 400, "invalid request body")
+			return
+		}
+		var bi *inbox
+		if req.Inbox != "" {
+			// drop-link upload: the proven, live inbox is the capability - it
+			// opens the lane on passphrase-gated and members-only instances
+			// too, scoped to this inbox (its cap and lifetime, registered at
+			// finish). Senders never need an account or the site key.
+			if validSlug(req.Inbox) {
+				bi = loadInbox(dir, req.Inbox)
+			}
+			if bi == nil || bi.Expires < time.Now().Unix() {
+				httpError(w, 404, "no such reverse share")
+				return
+			}
+			if !bi.proves(req.Proof) {
+				httpError(w, 403, "this drop link does not match - ask the collector for the intact link")
+				return
+			}
+			if req.Public {
+				httpError(w, 400, "drop links take encrypted uploads only")
+				return
+			}
+		} else if !laneOpen(w, r, key, owns) {
 			return
 		}
 		if _, ok := parseTTL(req.TTL); !ok {
@@ -1932,6 +1963,10 @@ func uploadInit(dir string, owns *shareIndex) http.HandlerFunc {
 			httpError(w, 400, "blob size out of range")
 			return
 		}
+		if bi != nil && req.Len > bi.MaxSize {
+			httpError(w, 403, "file exceeds the reverse share cap")
+			return
+		}
 		if !roomFor(dir, req.Len) {
 			httpError(w, 507, "storage is full")
 			return
@@ -1949,7 +1984,11 @@ func uploadInit(dir string, owns *shareIndex) http.HandlerFunc {
 			httpError(w, 500, "could not store upload")
 			return
 		}
-		b, _ := json.Marshal(uprec{Len: req.Len, TTL: req.TTL, Salt: req.Salt, Burn: req.Burn, Created: time.Now().Unix(), Public: req.Public, Slug: req.Slug})
+		u := uprec{Len: req.Len, TTL: req.TTL, Salt: req.Salt, Burn: req.Burn, Created: time.Now().Unix(), Public: req.Public, Slug: req.Slug}
+		if bi != nil {
+			u.Inbox, u.InboxAt = bi.Slug, bi.Created
+		}
+		b, _ := json.Marshal(u)
 		if err := os.WriteFile(filepath.Join(rd, "upload.json"), b, 0o600); err != nil {
 			log.Print(err)
 			httpError(w, 500, "could not store upload")
@@ -1973,28 +2012,22 @@ func newUploadID(uploads string) string { // same retry contract as newID, scope
 }
 
 // uploadChunk stores one ciphertext chunk; repeated PUT = resume (overwrite).
-func uploadChunk(dir string) http.HandlerFunc {
+func uploadChunk(dir, key string, owns *shareIndex) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if !validID(id) {
 			http.NotFound(w, r)
 			return
 		}
+		u, found := loadUprec(dir, id)
+		if u.Inbox == "" && !laneOpen(w, r, key, owns) { // drop-link sessions carry their own capability
+			return
+		}
+		if !found || u.Finished != "" {
+			http.NotFound(w, r) // unknown, or closed by finish: renames land nowhere
+			return
+		}
 		rd := filepath.Join(dir, "uploads", id)
-		b, err := os.ReadFile(filepath.Join(rd, "upload.json"))
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		var u uprec
-		if json.Unmarshal(b, &u) != nil {
-			http.NotFound(w, r)
-			return
-		}
-		if u.Finished != "" {
-			http.NotFound(w, r) // session closed by finish; renames land nowhere
-			return
-		}
 		n, err := strconv.Atoi(r.PathValue("n"))
 		if err != nil || n < 0 || n >= int(chunksFor(u.Len, cfgChunk())) {
 			httpError(w, 400, "bad chunk index")
@@ -2047,7 +2080,7 @@ func uploadAbort(dir string) http.HandlerFunc {
 }
 
 // uploadFinish verifies the chunk set, joins it, promotes to a paste.
-func uploadFinish(dir string, owns *shareIndex) http.HandlerFunc {
+func uploadFinish(dir, key string, owns *shareIndex) http.HandlerFunc {
 	// per-session serialization: two racing finishes of one session would
 	// O_TRUNC each other's join and the loser's cleanup would delete the
 	// winner's blob under a live meta. A waiter re-runs after the winner and
@@ -2081,29 +2114,30 @@ func uploadFinish(dir string, owns *shareIndex) http.HandlerFunc {
 			}
 			mu.Unlock()
 		}()
-		if cfgLocked() && owns.sess.identFrom(r) == nil { // v0.11: invite-only compose lane
-			httpError(w, 403, "sign in to paste on this locked instance")
+		u, found := loadUprec(dir, id)
+		if u.Inbox == "" && !laneOpen(w, r, key, owns) { // drop-link sessions carry their own capability
 			return
 		}
 		if _, err := os.Stat(filepath.Join(dir, id+".json")); err == nil {
 			respond(w, 200, map[string]string{"id": id}) // idempotent double finish
 			return
 		}
-		b, err := os.ReadFile(filepath.Join(dir, "uploads", id, "upload.json"))
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		var u uprec
-		if json.Unmarshal(b, &u) != nil {
+		if !found {
 			http.NotFound(w, r)
 			return
 		}
 		if u.Finished != "" {
-			// tombstoned session (slugged finish already landed): the marker
-			// carries the final id, so a repeat still answers 200 idempotently
+			// tombstoned session (slugged or drop-link finish already landed):
+			// the marker carries the final id, so a repeat still answers 200
 			respond(w, 200, map[string]string{"id": u.Finished})
 			return
+		}
+		var bi *inbox
+		if u.Inbox != "" {
+			if bi = boundInbox(dir, u); bi == nil {
+				httpError(w, 404, "no such reverse share")
+				return
+			}
 		}
 		finalID := u.Slug
 		if finalID == "" {
@@ -2196,7 +2230,11 @@ func uploadFinish(dir string, owns *shareIndex) http.HandlerFunc {
 			httpError(w, 403, "share limit reached for this account")
 			return
 		}
-		pb, _ := json.Marshal(paste{Len: u.Len, Salt: u.Salt, Burn: u.Burn, Public: u.Public, Expires: time.Now().Add(ttl).Unix()})
+		exp := time.Now().Add(ttl).Unix()
+		if bi != nil && exp > bi.Expires {
+			exp = bi.Expires // arrivals die with their drop link, whatever ttl the sender asked
+		}
+		pb, _ := json.Marshal(paste{Len: u.Len, Salt: u.Salt, Burn: u.Burn, Public: u.Public, Expires: exp})
 		if u.Slug != "" {
 			// meta is the claim: written last, exclusively - if the slug was
 			// taken by a TEXT paste (no blob to collide), our blob goes away
@@ -2227,10 +2265,26 @@ func uploadFinish(dir string, owns *shareIndex) http.HandlerFunc {
 			httpError(w, 500, "could not store paste")
 			return
 		}
+		if bi != nil {
+			if err := owns.sess.addArrival(dir, u, finalID); err != nil {
+				// the inbox went away mid-finish (or its row would not save):
+				// no unregistered arrival may outlive the drop link it came by
+				os.Remove(filepath.Join(dir, finalID+".json"))
+				os.Remove(blobPath)
+				if errors.Is(err, errNoInbox) {
+					httpError(w, 404, "no such reverse share")
+				} else {
+					log.Print(err)
+					httpError(w, 500, "could not register upload")
+				}
+				return
+			}
+		}
 		os.RemoveAll(rd)
-		if u.Slug != "" {
-			// keep a tombstone so a repeat finish still answers 200 (the
-			// sweep reaps it by age); non-slug sessions are removed outright
+		if u.Slug != "" || bi != nil {
+			// keep a tombstone so a repeat finish still answers 200 - slugged
+			// finishes live under another name, drop-link senders cannot pass
+			// the lane again; the sweep reaps it by age, others go outright
 			u.Finished = finalID
 			if tb, err := json.Marshal(u); err == nil {
 				if err := os.Mkdir(rd, 0o700); err == nil {
@@ -2368,7 +2422,7 @@ type sessions struct {
 	dir     string
 	secret  []byte
 	mu      sync.Mutex // serializes identity-store mutations (register, login rewrite, rename, promote)
-	inboxMu sync.Mutex // serializes inbox read-modify-write (rshareIn, rshareDelete)
+	inboxMu sync.Mutex // serializes inbox read-modify-write (addArrival, rshareDelete)
 }
 
 func newSessions(dir string) *sessions {

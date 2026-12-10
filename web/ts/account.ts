@@ -1,6 +1,6 @@
 import { $ } from "./dom";
 import { showWelcome, tourSeen } from "./tour";
-import { b64uFromBytes, bytesFromB64u, deriveKey, seal, KEY_B64U } from "./crypto";
+import { b64uFromBytes, bytesFromB64u, deriveBytes, passKey, dropProof, seal, KEY_B64U } from "./crypto";
 import { humanSize, copy } from "./ui";
 
 // Passkey account flows + the active-shares dashboard, both passkey-only.
@@ -486,19 +486,22 @@ export async function dashboardPage(): Promise<void> {
         let salt = "";
         let check = "";
         let keyB64 = "";
+        let proof = "";
         if (pass) {
-          // passphrase uplink: the server stores the public salt + a sealed
-          // verifier; the passphrase itself never leaves this tab
+          // passphrase uplink: the server stores the public salt, a sealed
+          // verifier and the drop proof's hash; the passphrase never leaves this tab
           salt = b64uFromBytes(crypto.getRandomValues(new Uint8Array(16)));
-          const key = await deriveKey(pass, bytesFromB64u(salt));
-          check = await seal(key, "zeropaste-rshare");
+          const raw = await deriveBytes(pass, bytesFromB64u(salt));
+          check = await seal(await passKey(raw), "zeropaste-rshare");
+          proof = await dropProof(raw);
         } else {
           keyB64 = freshKeyB64(); // fragment mode: the uplink rides the key
+          proof = await dropProof(bytesFromB64u(keyB64));
         }
         const res = await fetch("/api/rshare", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ slug, ttl, maxSize: Math.round(mb * 1024 * 1024), salt, check }),
+          body: JSON.stringify({ slug, ttl, maxSize: Math.round(mb * 1024 * 1024), salt, check, proof }),
         });
         if (!res.ok) {
           throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? "create failed");
