@@ -29,7 +29,7 @@ The product is a threat model made code. This page states what zeropaste protect
 - **CI** (`ci.yml`) runs on every push and pull request - the full test/typecheck gate, the bundle-freshness check, the Nix package, the NixOS module booted in a VM, and the container smoke-tested with the compose hardening - and **daily `govulncheck`** against *both* shipped Go toolchains (the Docker builder and the Nix package), so a newly published Go advisory fails CI even when nothing in the repo moved.
 - base images are pinned by tag **and digest**; every action is pinned to a full commit SHA; workflows run with least-privilege tokens.
 - release images carry an SBOM and SLSA provenance attestation.
-- shipped toolchains track the patched Go release (currently Go 1.26.11: CVE-2026-97054 / GO-2026-6859 and the earlier eMudhra intermediate distrust, CVE-2026-111943).
+- shipped toolchains track the patched Go release (currently Go 1.26.12: CVE-2026-97047 / GO-2026-7052, CVE-2026-97054 / GO-2026-6859 and the earlier eMudhra intermediate distrust, CVE-2026-111943).
 
 ## the deliberate ceilings
 

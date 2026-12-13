@@ -6,13 +6,13 @@
 
 # zeropaste in one derivation: single Go binary, embedded web/, stdlib only.
 # rec: the -X main.version stamp interpolates the version attr in this set.
-# go_1_26, not the default go: nixpkgs moved its default to the 1.27 line,
-# whose 1.27.3 still carries CVE-2026-97054 (GO-2026-6859, net/http
-# MaxBytesReader crash - fixed in 1.26.11 / 1.27.4). The 1.26 line matches
-# go.mod and the docker builder (golang:1.26-alpine).
+# go_1_26, not the default go: the shipped toolchain stays on the 1.26 line
+# with go.mod and the docker builder, and nixpkgs' default 1.27 line trails
+# the Go security releases (1.27.4 still carries GO-2026-7052, fixed in
+# 1.26.12 / 1.27.5). CI's daily govulncheck flags the next one.
 (buildGoModule.override { go = go_1_26; }) rec {
   pname = "zeropaste";
-  version = "0.12.9";
+  version = "0.12.10";
   # explicit fileset, not ./.: a non-flake build (callPackage from a working
   # tree) would otherwise copy data/ - incl. the HMAC key in .session.key -
   # into the world-readable nix store. main_test.go: the check phase runs it.
