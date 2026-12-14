@@ -1,7 +1,7 @@
 # build - base images pinned by tag AND digest: reproducible, tamper-evident
 # builds; Dependabot (docker) proposes the patch bumps, which doubles as the
 # "Go security release landed" signal (ci.yml audits this exact toolchain)
-FROM golang:1.26.12-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS build
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS build
 WORKDIR /src
 COPY go.mod go.sum main.go ./
 COPY web/ ./web/
